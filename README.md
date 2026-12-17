@@ -434,6 +434,16 @@ npm run build
 npm test
 ```
 
+CI enforces formatting for both JavaScript/TypeScript (Prettier) and C++
+(clang-format). Both formatters are pinned dev dependencies; clang-format is a
+WebAssembly build, so no system install is needed and results match CI on every
+platform:
+
+```bash
+npm run format:check
+npm run format
+```
+
 Offline dictionary training is exposed as package CLIs:
 
 ```bash
