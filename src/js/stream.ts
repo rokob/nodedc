@@ -43,6 +43,15 @@ class NativeCompressorTransform extends Transform {
     void this.#handleOutput(this.nativeStream.endAsync(), callback);
   }
 
+  override _destroy(error: Error | null, callback: (error?: Error | null) => void): void {
+    // The native encoder holds megabytes V8 cannot see, so waiting for this
+    // wrapper to be collected lets finished and aborted encoders pile up between
+    // GCs. Free it now; if a push is still running on a worker thread, the
+    // native side defers the free until that job completes.
+    this.nativeStream.close();
+    callback(error);
+  }
+
   #emitHeader(): void {
     if (this.#headerSent || !this.header) {
       return;

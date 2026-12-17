@@ -17,6 +17,7 @@ namespace nodedc {
 
 Napi::FunctionReference BrotliCompressor::constructor_;
 Napi::FunctionReference BrotliDecompressor::constructor_;
+std::atomic<std::int64_t> BrotliCompressor::live_states_{0};
 
 namespace {
 
@@ -61,9 +62,15 @@ class CompressWorker final : public Napi::AsyncWorker {
     }
   }
 
-  void OnOK() override { deferred_.Resolve(ToNodeBuffer(Env(), std::move(output_))); }
+  void OnOK() override {
+    compressor_->OnAsyncWorkComplete();
+    deferred_.Resolve(ToNodeBuffer(Env(), std::move(output_)));
+  }
 
-  void OnError(const Napi::Error& error) override { deferred_.Reject(error.Value()); }
+  void OnError(const Napi::Error& error) override {
+    compressor_->OnAsyncWorkComplete();
+    deferred_.Reject(error.Value());
+  }
 
  private:
   Napi::Promise::Deferred deferred_;
@@ -83,12 +90,15 @@ Napi::Function BrotliCompressor::Init(Napi::Env env) {
                                         InstanceMethod("pushAsync", &BrotliCompressor::PushAsync),
                                         InstanceMethod("end", &BrotliCompressor::End),
                                         InstanceMethod("endAsync", &BrotliCompressor::EndAsync),
+                                        InstanceMethod("close", &BrotliCompressor::Close),
                                     });
 
   constructor_ = Napi::Persistent(ctor);
   constructor_.SuppressDestruct();
   return ctor;
 }
+
+std::int64_t BrotliCompressor::LiveStateCount() { return live_states_.load(); }
 
 Napi::Function BrotliDecompressor::Init(Napi::Env env) {
   Napi::Function ctor = DefineClass(env, "BrotliDecompressor",
@@ -106,6 +116,9 @@ BrotliCompressor::BrotliCompressor(const Napi::CallbackInfo& info)
     : Napi::ObjectWrap<BrotliCompressor>(info),
       dictionary_(nullptr),
       state_(nullptr),
+      pending_async_work_(0),
+      release_requested_(false),
+      closed_(false),
       ended_(false) {
   Napi::Env env = info.Env();
 
@@ -123,6 +136,8 @@ BrotliCompressor::BrotliCompressor(const Napi::CallbackInfo& info)
 
   Napi::Object options =
       info.Length() > 1 && info[1].IsObject() ? info[1].As<Napi::Object>() : Napi::Object::New(env);
+  const int quality = BrotliPreparedDictionary::GetQuality(options);
+  const int window_bits = BrotliPreparedDictionary::GetWindowBits(options);
 
   if (!BrotliEncoderEnsureStaticInit()) {
     throw Napi::Error::New(env, "Failed to initialize Brotli encoder static state.");
@@ -132,8 +147,6 @@ BrotliCompressor::BrotliCompressor(const Napi::CallbackInfo& info)
     throw Napi::Error::New(env, "Failed to create the Brotli encoder state.");
   }
 
-  const int quality = BrotliPreparedDictionary::GetQuality(options);
-  const int window_bits = BrotliPreparedDictionary::GetWindowBits(options);
   if (!BrotliEncoderSetParameter(state_, BROTLI_PARAM_QUALITY, static_cast<uint32_t>(quality)) ||
       !BrotliEncoderSetParameter(state_, BROTLI_PARAM_LGWIN, static_cast<uint32_t>(window_bits)) ||
       !BrotliEncoderAttachPreparedDictionary(state_, dictionary_->prepared())) {
@@ -141,46 +154,85 @@ BrotliCompressor::BrotliCompressor(const Napi::CallbackInfo& info)
     state_ = nullptr;
     throw Napi::Error::New(env, "Failed to configure the Brotli encoder state.");
   }
+  ++live_states_;
 }
 
 BrotliCompressor::~BrotliCompressor() {
+  // Any queued worker holds a strong reference to this object, so no async work
+  // can be in flight by the time the wrapper is finalized.
+  ReleaseState();
   dictionary_ref_.Reset();
+}
+
+void BrotliCompressor::ThrowIfUnusable(Napi::Env env) const {
+  if (closed_) {
+    throw Napi::Error::New(env, "BrotliCompressor has been closed.");
+  }
+  if (ended_) {
+    throw Napi::Error::New(env, "BrotliCompressor has already been ended.");
+  }
+}
+
+Napi::Promise BrotliCompressor::QueueWork(Napi::Env env, std::vector<std::uint8_t>&& input,
+                                          bool finish) {
+  auto* worker = new CompressWorker(env, this, Value(), std::move(input), finish);
+  ++pending_async_work_;
+  worker->Queue();
+  return worker->GetPromise();
+}
+
+void BrotliCompressor::OnAsyncWorkComplete() {
+  --pending_async_work_;
+  if (release_requested_) {
+    RequestRelease();
+  }
+}
+
+void BrotliCompressor::RequestRelease() {
+  release_requested_ = true;
+  if (pending_async_work_ == 0) {
+    ReleaseState();
+  }
+}
+
+void BrotliCompressor::ReleaseState() {
   if (state_ != nullptr) {
     BrotliEncoderDestroyInstance(state_);
     state_ = nullptr;
+    --live_states_;
   }
 }
 
 Napi::Value BrotliCompressor::Push(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  if (ended_) {
-    throw Napi::Error::New(env, "BrotliCompressor has already been ended.");
-  }
+  ThrowIfUnusable(env);
   if (info.Length() != 1 || !info[0].IsBuffer()) {
     throw Napi::TypeError::New(env, "push expects a Buffer.");
   }
 
   const auto input = BrotliPreparedDictionary::AsByteVector(info[0], "input");
-  return ToNodeBuffer(env, Process(input.data(), input.size(), false));
+  try {
+    return ToNodeBuffer(env, Process(input.data(), input.size(), false));
+  } catch (const std::exception& error) {
+    throw Napi::Error::New(env, error.what());
+  }
 }
 
 Napi::Value BrotliCompressor::PushAsync(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  if (ended_) {
-    throw Napi::Error::New(env, "BrotliCompressor has already been ended.");
-  }
+  ThrowIfUnusable(env);
   if (info.Length() != 1 || !info[0].IsBuffer()) {
     throw Napi::TypeError::New(env, "pushAsync expects a Buffer.");
   }
 
-  auto input = BrotliPreparedDictionary::AsByteVector(info[0], "input");
-  auto* worker = new CompressWorker(env, this, Value(), std::move(input), false);
-  worker->Queue();
-  return worker->GetPromise();
+  return QueueWork(env, BrotliPreparedDictionary::AsByteVector(info[0], "input"), false);
 }
 
 Napi::Value BrotliCompressor::End(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
+  if (closed_) {
+    throw Napi::Error::New(env, "BrotliCompressor has been closed.");
+  }
   if (ended_) {
     return Napi::Buffer<std::uint8_t>::Copy(env, nullptr, 0);
   }
@@ -190,11 +242,22 @@ Napi::Value BrotliCompressor::End(const Napi::CallbackInfo& info) {
   }
 
   ended_ = true;
-  return ToNodeBuffer(env, Process(nullptr, 0, true));
+  std::vector<std::uint8_t> output;
+  try {
+    output = Process(nullptr, 0, true);
+  } catch (const std::exception& error) {
+    RequestRelease();
+    throw Napi::Error::New(env, error.what());
+  }
+  RequestRelease();
+  return ToNodeBuffer(env, std::move(output));
 }
 
 Napi::Value BrotliCompressor::EndAsync(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
+  if (closed_) {
+    throw Napi::Error::New(env, "BrotliCompressor has been closed.");
+  }
   if (ended_) {
     return MakeResolvedBufferPromise(env, std::vector<std::uint8_t>());
   }
@@ -204,14 +267,24 @@ Napi::Value BrotliCompressor::EndAsync(const Napi::CallbackInfo& info) {
   }
 
   ended_ = true;
-  auto* worker = new CompressWorker(env, this, Value(), std::vector<std::uint8_t>(), true);
-  worker->Queue();
-  return worker->GetPromise();
+  Napi::Promise promise = QueueWork(env, std::vector<std::uint8_t>(), true);
+  // The finish job is the encoder's last use; it is freed as soon as it lands.
+  RequestRelease();
+  return promise;
+}
+
+Napi::Value BrotliCompressor::Close(const Napi::CallbackInfo& info) {
+  closed_ = true;
+  RequestRelease();
+  return info.Env().Undefined();
 }
 
 std::vector<std::uint8_t> BrotliCompressor::Process(const std::uint8_t* data, std::size_t size,
                                                     bool finish) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (state_ == nullptr) {
+    throw std::runtime_error("Brotli encoder state has already been released.");
+  }
   size_t available_in = size;
   const uint8_t* next_in = data;
   std::vector<std::uint8_t> output;

@@ -14,6 +14,7 @@ namespace nodedc {
 
 Napi::FunctionReference ZstdCompressor::constructor_;
 Napi::FunctionReference ZstdDecompressor::constructor_;
+std::atomic<std::int64_t> ZstdCompressor::live_states_{0};
 
 namespace {
 
@@ -89,9 +90,15 @@ class CompressWorker final : public Napi::AsyncWorker {
     }
   }
 
-  void OnOK() override { deferred_.Resolve(ToNodeBuffer(Env(), std::move(output_))); }
+  void OnOK() override {
+    compressor_->OnAsyncWorkComplete();
+    deferred_.Resolve(ToNodeBuffer(Env(), std::move(output_)));
+  }
 
-  void OnError(const Napi::Error& error) override { deferred_.Reject(error.Value()); }
+  void OnError(const Napi::Error& error) override {
+    compressor_->OnAsyncWorkComplete();
+    deferred_.Reject(error.Value());
+  }
 
  private:
   Napi::Promise::Deferred deferred_;
@@ -111,6 +118,7 @@ Napi::Function ZstdCompressor::Init(Napi::Env env) {
                                         InstanceMethod("pushAsync", &ZstdCompressor::PushAsync),
                                         InstanceMethod("end", &ZstdCompressor::End),
                                         InstanceMethod("endAsync", &ZstdCompressor::EndAsync),
+                                        InstanceMethod("close", &ZstdCompressor::Close),
                                     });
 
   constructor_ = Napi::Persistent(ctor);
@@ -118,8 +126,16 @@ Napi::Function ZstdCompressor::Init(Napi::Env env) {
   return ctor;
 }
 
+std::int64_t ZstdCompressor::LiveStateCount() { return live_states_.load(); }
+
 ZstdCompressor::ZstdCompressor(const Napi::CallbackInfo& info)
-    : Napi::ObjectWrap<ZstdCompressor>(info), dictionary_(nullptr), cctx_(nullptr), ended_(false) {
+    : Napi::ObjectWrap<ZstdCompressor>(info),
+      dictionary_(nullptr),
+      cctx_(nullptr),
+      pending_async_work_(0),
+      release_requested_(false),
+      closed_(false),
+      ended_(false) {
   Napi::Env env = info.Env();
 
   if (info.Length() < 1 || !info[0].IsObject()) {
@@ -137,8 +153,10 @@ ZstdCompressor::ZstdCompressor(const Napi::CallbackInfo& info)
   Napi::Object options =
       info.Length() > 1 ? RequireOptionsObject(env, info[1]) : Napi::Object::New(env);
 
-  cctx_ = ZSTD_createCCtx();
-  if (cctx_ == nullptr) {
+  // Owned by a unique_ptr until fully configured: a throwing constructor never
+  // runs the destructor, so a bare pointer would leak on any failure below.
+  UniqueCCtx cctx(ZSTD_createCCtx());
+  if (cctx == nullptr) {
     throw Napi::Error::New(env, "Failed to create the Zstd compression context.");
   }
 
@@ -146,53 +164,95 @@ ZstdCompressor::ZstdCompressor(const Napi::CallbackInfo& info)
   const bool checksum = PreparedDictionary::GetChecksumFlag(options);
   const ZSTD_CDict* cdict = dictionary_->GetOrCreateCDict(compression_level);
 
-  PreparedDictionary::ThrowZstdError(env, ZSTD_CCtx_refCDict(cctx_, cdict),
+  PreparedDictionary::ThrowZstdError(env, ZSTD_CCtx_refCDict(cctx.get(), cdict),
                                      "Failed to attach the Zstd dictionary");
-  PreparedDictionary::ThrowZstdError(env, ZSTD_CCtx_setParameter(cctx_, ZSTD_c_contentSizeFlag, 0),
+  PreparedDictionary::ThrowZstdError(env,
+                                     ZSTD_CCtx_setParameter(cctx.get(), ZSTD_c_contentSizeFlag, 0),
                                      "Failed to disable the Zstd content size flag for streaming");
   PreparedDictionary::ThrowZstdError(
-      env, ZSTD_CCtx_setParameter(cctx_, ZSTD_c_checksumFlag, checksum ? 1 : 0),
+      env, ZSTD_CCtx_setParameter(cctx.get(), ZSTD_c_checksumFlag, checksum ? 1 : 0),
       "Failed to set the Zstd checksum flag");
+
+  cctx_ = cctx.release();
+  ++live_states_;
 }
 
 ZstdCompressor::~ZstdCompressor() {
+  // Any queued worker holds a strong reference to this object, so no async work
+  // can be in flight by the time the wrapper is finalized.
+  ReleaseState();
   dictionary_ref_.Reset();
+}
+
+void ZstdCompressor::ThrowIfUnusable(Napi::Env env) const {
+  if (closed_) {
+    throw Napi::Error::New(env, "ZstdCompressor has been closed.");
+  }
+  if (ended_) {
+    throw Napi::Error::New(env, "ZstdCompressor has already been ended.");
+  }
+}
+
+Napi::Promise ZstdCompressor::QueueWork(Napi::Env env, std::vector<std::uint8_t>&& input,
+                                        bool end_frame) {
+  auto* worker = new CompressWorker(env, this, Value(), std::move(input), end_frame);
+  ++pending_async_work_;
+  worker->Queue();
+  return worker->GetPromise();
+}
+
+void ZstdCompressor::OnAsyncWorkComplete() {
+  --pending_async_work_;
+  if (release_requested_) {
+    RequestRelease();
+  }
+}
+
+void ZstdCompressor::RequestRelease() {
+  release_requested_ = true;
+  if (pending_async_work_ == 0) {
+    ReleaseState();
+  }
+}
+
+void ZstdCompressor::ReleaseState() {
   if (cctx_ != nullptr) {
     ZSTD_freeCCtx(cctx_);
     cctx_ = nullptr;
+    --live_states_;
   }
 }
 
 Napi::Value ZstdCompressor::Push(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  if (ended_) {
-    throw Napi::Error::New(env, "ZstdCompressor has already been ended.");
-  }
+  ThrowIfUnusable(env);
   if (info.Length() != 1 || !info[0].IsBuffer()) {
     throw Napi::TypeError::New(env, "push expects a Buffer.");
   }
 
   const auto input = PreparedDictionary::AsByteVector(info[0], "input");
-  return ToNodeBuffer(env, Process(input.data(), input.size(), false));
+  try {
+    return ToNodeBuffer(env, Process(input.data(), input.size(), false));
+  } catch (const std::exception& error) {
+    throw Napi::Error::New(env, error.what());
+  }
 }
 
 Napi::Value ZstdCompressor::PushAsync(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
-  if (ended_) {
-    throw Napi::Error::New(env, "ZstdCompressor has already been ended.");
-  }
+  ThrowIfUnusable(env);
   if (info.Length() != 1 || !info[0].IsBuffer()) {
     throw Napi::TypeError::New(env, "pushAsync expects a Buffer.");
   }
 
-  auto input = PreparedDictionary::AsByteVector(info[0], "input");
-  auto* worker = new CompressWorker(env, this, Value(), std::move(input), false);
-  worker->Queue();
-  return worker->GetPromise();
+  return QueueWork(env, PreparedDictionary::AsByteVector(info[0], "input"), false);
 }
 
 Napi::Value ZstdCompressor::End(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
+  if (closed_) {
+    throw Napi::Error::New(env, "ZstdCompressor has been closed.");
+  }
   if (ended_) {
     return Napi::Buffer<std::uint8_t>::Copy(env, nullptr, 0);
   }
@@ -202,11 +262,22 @@ Napi::Value ZstdCompressor::End(const Napi::CallbackInfo& info) {
   }
 
   ended_ = true;
-  return ToNodeBuffer(env, Process(nullptr, 0, true));
+  std::vector<std::uint8_t> output;
+  try {
+    output = Process(nullptr, 0, true);
+  } catch (const std::exception& error) {
+    RequestRelease();
+    throw Napi::Error::New(env, error.what());
+  }
+  RequestRelease();
+  return ToNodeBuffer(env, std::move(output));
 }
 
 Napi::Value ZstdCompressor::EndAsync(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
+  if (closed_) {
+    throw Napi::Error::New(env, "ZstdCompressor has been closed.");
+  }
   if (ended_) {
     return MakeResolvedBufferPromise(env, std::vector<std::uint8_t>());
   }
@@ -215,14 +286,25 @@ Napi::Value ZstdCompressor::EndAsync(const Napi::CallbackInfo& info) {
   }
 
   ended_ = true;
-  auto* worker = new CompressWorker(env, this, Value(), std::vector<std::uint8_t>(), true);
-  worker->Queue();
-  return worker->GetPromise();
+  Napi::Promise promise = QueueWork(env, std::vector<std::uint8_t>(), true);
+  // The end-of-frame job is the context's last use; it is freed as soon as it
+  // lands.
+  RequestRelease();
+  return promise;
+}
+
+Napi::Value ZstdCompressor::Close(const Napi::CallbackInfo& info) {
+  closed_ = true;
+  RequestRelease();
+  return info.Env().Undefined();
 }
 
 std::vector<std::uint8_t> ZstdCompressor::Process(const std::uint8_t* data, std::size_t size,
                                                   bool end_frame) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (cctx_ == nullptr) {
+    throw std::runtime_error("Zstd compression context has already been released.");
+  }
   ZSTD_inBuffer in = {data, size, 0};
   std::vector<std::uint8_t> output;
 

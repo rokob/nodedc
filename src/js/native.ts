@@ -86,6 +86,8 @@ export interface NativeBinding {
   readonly ZstdDecompressor: new (
     dictionary: NativeZstdPreparedDictionary,
   ) => NativeZstdDecompressor;
+  /** Count of native compressor states currently allocated in this process. */
+  getLiveCompressorStates(): { readonly brotli: number; readonly zstd: number };
 }
 
 export interface NativeTrainBinding {
@@ -126,6 +128,8 @@ export interface NativeBrotliCompressor {
   pushAsync(input: Buffer): Promise<Buffer>;
   end(): Buffer;
   endAsync(): Promise<Buffer>;
+  /** Frees the encoder now, or once in-flight async work completes. Idempotent. */
+  close(): void;
 }
 
 export interface NativeBrotliDecompressor {
@@ -175,6 +179,8 @@ export interface NativeZstdCompressor {
   pushAsync(input: Buffer): Promise<Buffer>;
   end(): Buffer;
   endAsync(): Promise<Buffer>;
+  /** Frees the context now, or once in-flight async work completes. Idempotent. */
+  close(): void;
 }
 
 export interface NativeZstdDecompressor {
