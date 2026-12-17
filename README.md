@@ -267,6 +267,14 @@ Streaming compressors execute compression work asynchronously in the native
 addon so multiple concurrent response streams can make progress without
 blocking the main event loop on compression.
 
+Each stream's native encoder holds several megabytes that V8 does not see, so
+it is freed as soon as the stream finishes or is destroyed rather than when the
+stream object is garbage collected. `pipeline()` destroys streams on error or
+client disconnect for you; if you manage a stream by hand, call `destroy()` on
+one you abandon before ending it. To watch for leaked encoders,
+`loadNativeBinding().getLiveCompressorStates()` reports how many are currently
+allocated.
+
 Supported tuning options today:
 
 - Zstandard: `quality`, `checksum`
