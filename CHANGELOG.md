@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.6](https://github.com/rokob/nodedc/compare/nodedc-v0.6.5...nodedc-v0.6.6) (2026-12-17)
+
+
+### Bug Fixes
+
+* **stream:** free native compressor state when streams finish or close ([#92](https://github.com/rokob/nodedc/issues/92)) ([399bacb](https://github.com/rokob/nodedc/commit/399bacb36d2b2722e4125fdd5c3ef9d04f6ef52e))
+
 ## [0.6.5](https://github.com/rokob/nodedc/compare/nodedc-v0.6.4...nodedc-v0.6.5) (2026-11-11)
 
 
