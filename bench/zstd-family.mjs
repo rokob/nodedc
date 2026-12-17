@@ -64,7 +64,9 @@ async function main() {
     const payloads = makePayloadFamily(count);
     console.log(`responses=${count}`);
 
-    const builtIn = await benchmark(payloads, (payload) => zstdCompressAsync(payload, builtinOptions));
+    const builtIn = await benchmark(payloads, (payload) =>
+      zstdCompressAsync(payload, builtinOptions),
+    );
     const publicApi = await benchmark(payloads, (payload) =>
       prepared.compress(payload, nativeOptions),
     );

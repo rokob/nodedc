@@ -17,7 +17,7 @@ namespace nodedc {
 
 class PreparedDictionary : public Napi::ObjectWrap<PreparedDictionary> {
  public:
- static Napi::Function Init(Napi::Env env);
+  static Napi::Function Init(Napi::Env env);
   PreparedDictionary(const Napi::CallbackInfo& info);
   ~PreparedDictionary() override;
 

@@ -269,8 +269,7 @@ Napi::Value PreparedDictionary::Compress(const Napi::CallbackInfo& info) {
 }
 
 std::vector<std::uint8_t> PreparedDictionary::CompressBytes(const std::vector<std::uint8_t>& input,
-                                                            int compression_level,
-                                                            bool checksum) {
+                                                            int compression_level, bool checksum) {
   const ZSTD_CDict* cdict = GetOrCreateCDict(compression_level);
 
   UniqueCCtx cctx(ZSTD_createCCtx());

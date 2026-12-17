@@ -190,8 +190,9 @@ int BrotliPreparedDictionary::GetWindowBits(const Napi::Object& options) {
   return window.As<Napi::Number>().Int32Value();
 }
 
-std::vector<std::uint8_t> BrotliPreparedDictionary::CollectEncoderOutput(
-    BrotliEncoderState* state, const std::uint8_t* data, std::size_t size) {
+std::vector<std::uint8_t> BrotliPreparedDictionary::CollectEncoderOutput(BrotliEncoderState* state,
+                                                                         const std::uint8_t* data,
+                                                                         std::size_t size) {
   std::vector<std::uint8_t> output;
   size_t available_in = size;
   const uint8_t* next_in = data;

@@ -1,7 +1,4 @@
-import {
-  hashBytesToStructuredField,
-  structuredFieldToHashBytes,
-} from './transport.js';
+import { hashBytesToStructuredField, structuredFieldToHashBytes } from './transport.js';
 import { DictionaryStore } from './store.js';
 
 import type {
