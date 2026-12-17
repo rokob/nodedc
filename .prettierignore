@@ -4,3 +4,4 @@ node_modules
 prebuilds
 vendor
 *.node
+CHANGELOG.md

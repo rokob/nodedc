@@ -39,8 +39,7 @@ class BrotliPreparedDictionary : public Napi::ObjectWrap<BrotliPreparedDictionar
   Napi::Value Decompress(const Napi::CallbackInfo& info);
 
   static std::vector<std::uint8_t> CollectEncoderOutput(BrotliEncoderStateStruct* state,
-                                                        const std::uint8_t* data,
-                                                        std::size_t size);
+                                                        const std::uint8_t* data, std::size_t size);
   static std::string DecoderErrorMessage(BrotliDecoderStateStruct* state, const char* context);
 
   std::vector<std::uint8_t> bytes_;

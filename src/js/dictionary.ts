@@ -11,11 +11,7 @@ import {
   createDecompressStream,
   createTransportCompressStream,
 } from './stream.js';
-import {
-  getTransportInfo,
-  prependTransportFrame,
-  stripTransportFrame,
-} from './transport.js';
+import { getTransportInfo, prependTransportFrame, stripTransportFrame } from './transport.js';
 
 import type {
   CompressOptions,
