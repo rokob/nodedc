@@ -78,7 +78,7 @@
     "@wasm-fmt/clang-format": "22.1.1",
     "node-gyp": "^13.0.2",
     "prebuildify": "^6.0.1",
-    "prettier": "3.9.6",
+    "prettier": "3.10.3",
     "tsx": "^4.20.5",
     "typescript": "^7.0.2"
   }
